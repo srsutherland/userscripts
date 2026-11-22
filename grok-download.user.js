@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grok Download
 // @namespace    http://dragonfang.tech
-// @version      2026.11.12
+// @version      2026.11.21
 // @description  Download content from Grok.com
 // @author       dragonfang
 // @match        https://grok.com/*
@@ -9,86 +9,6 @@
 // @grant        none
 // ==/UserScript==
 'use strict';
-
-// pattern1: https://grok.com/c/<id>
-// pattern2: https://grok.com/project/<proj-id>?chat=<id>
-// ids are hex strings with hyphens
-const getGrokIdFromUrl = () => {
-    const url = window.location.href;
-    const pattern1 = /\.com\/c\/([0-9a-fA-F-]+)/;
-    const pattern2 = /\.com\/project\/[^?]+\?chat=([0-9a-fA-F-]+)/;
-
-    let match = url.match(pattern1);
-    if (match) {
-        return match[1];
-    }
-
-    match = url.match(pattern2);
-    if (match) {
-        return match[1];
-    }
-
-    console.warn("Not a recognized Grok URL:", url);
-    return null;
-};
-
-// https://grok.com/rest/app-chat/conversations/<id>/responses
-const fetchGrokResponses = async (id) => {
-    const rest = "https://grok.com/rest";
-    const url = `${rest}/app-chat/conversations/${id}/responses`;
-    const r = await fetch(url);
-    const j = await r.json();
-    return j;
-};
-
-const fetchGrokConversationData = async () => {
-    const id = getGrokIdFromUrl();
-    if (!id) return null;
-
-    const j = await fetchGrokResponses(id);
-    return j;
-};
-
-/* keys of interest in a response object:
-    responseId, 
-    parentResponseId,
-    message,
-    sender,
-    createdTime,
-*/
-
-const extractGrokThread = (responses) => {
-    if (!responses) return null;
-    // If object with a "responses" key, extract it
-    if (responses.responses) {
-        responses = responses.responses;
-    }
-    if (!Array.isArray(responses)) {
-        console.warn("Expected an array of responses, got:", responses);
-        return null;
-    }
-
-    const conversation = [];
-    const responseMap = new Map(responses.map(r => [r.responseId, r]));
-
-    // Start with the last response
-    let r = responses.at(-1);
-    while (r) {
-        conversation.unshift(r);
-        if (!r.parentResponseId) break;
-        r = responseMap.get(r.parentResponseId);
-    }
-
-    return conversation;
-};
-
-const getGrokThread = async () => {
-    const j = await fetchGrokConversationData();
-    if (!j) return null;
-    const responses = j.responses;
-
-    return extractGrokThread(responses);
-};
 
 const wrapInCallout = (text, type, title='', collapsed=null) => {
     let collapser = '';
@@ -103,21 +23,6 @@ const wrapInCallout = (text, type, title='', collapsed=null) => {
     return lines.join('\n> ');
 };
 
-const formatGrokThreadAsMarkdown = (thread, title) => {
-    if (!thread) return '';
-    const blocks =  thread.map(r => 
-        r.sender == 'human' ? 
-            wrapInCallout(r.message, 'USER') : 
-            r.message
-    )
-    // if title is null, grab it from the page title
-    if (!title) {
-        title = document.title;
-    }
-    blocks.unshift(`# ${title}`);
-    return blocks.join('\n\n');
-};
-
 const dateString = () => {
     const now = new Date();
     return now
@@ -125,11 +30,128 @@ const dateString = () => {
         .replace(/ (\d+):(\d+):\d+/, "-$1$2");
 };
 
+
+class Grok {
+    /**
+     * Extracts the chat ID from a Grok URL.
+     * IDs are hex strings with hyphens.
+     * - `https://grok.com/c/<id>`
+     * - `https://grok.com/project/<proj-id>?chat=<id>`
+     * @param {string|URL} [url] - defaults to current page URL
+     * @returns {string|null} - Extracted chat ID, or null
+     */
+    static getIdFromUrl(url) {
+        url = new URL(url || window.location.href);
+        let id = null; // {string|null}
+
+        // Chat
+        if (url.pathname.startsWith('/c/')) {
+            id = url.pathname.split('/')[2]; // [0] is ""
+        }
+        // Project chat
+        if (url.pathname.startsWith('/project/')) {
+            id = url.searchParams.get('chat');
+        }
+        // else
+        if (!id) {
+            console.warn("Not a recognized Grok URL:", url.href);
+        }
+        return id;
+    }
+
+    /**
+     * Fetches responses for a given chat ID.
+     * - `https://grok.com/rest/app-chat/conversations/<id>/responses`
+     * @param {string} id - Chat ID
+     * @returns {Promise<Object>} - JSON response from the API
+     */
+    static async fetchResponses(id) {
+        const restapi = "https://grok.com/rest";
+        const url = `${restapi}/app-chat/conversations/${id}/responses`;
+        const r = await fetch(url);
+        const j = await r.json();
+        return j;
+    }
+
+    /**
+     * Fetches the conversation data for the current chat.
+     * @returns {Promise<Object|null>} - JSON response from the API or null if no chat ID is found
+     */
+    static async fetchConversationData() {
+        const id = Grok.getIdFromUrl();
+        if (!id) return null;
+
+        const j = await Grok.fetchResponses(id);
+        return j;
+    }
+
+    /* keys of interest in a response object:
+        responseId, 
+        parentResponseId,
+        message,
+        sender,
+        createdTime,
+    */
+
+    static extractThread(responses) {
+        if (!responses) return null;
+        // If object with a "responses" key, extract it
+        if (responses.responses) {
+            responses = responses.responses;
+        }
+        if (!Array.isArray(responses)) {
+            const msg = "Expected an array of responses, got: ";
+            console.warn(msg, responses);
+            return null;
+        }
+
+        const conversation = [];
+        const responsesById = new Map(
+            responses.map(r => [r.responseId, r])
+        );
+
+        // Start with the last response
+        let r = responses.at(-1);
+        while (r) {
+            conversation.unshift(r);
+            if (!r.parentResponseId) break;
+            r = responsesById.get(r.parentResponseId);
+        }
+
+        return conversation;
+    }
+
+    static async getThread() {
+        const j = await Grok.fetchConversationData();
+        if (!j) return null;
+        const responses = j.responses;
+
+        return Grok.extractThread(responses);
+    }
+
+    static formatThreadAsMarkdown(thread, title) {
+        if (!thread) return '';
+        const toMsg_wrapIfHuman = r =>
+            r.sender == 'human' ? 
+                wrapInCallout(r.message, 'USER') :
+                r.message;
+        const blocks = thread.map(toMsg_wrapIfHuman);
+        // if title is null, grab it from the page title
+        if (!title) {
+            title = document.title;
+        }
+        blocks.unshift(`# ${title}`);
+        return blocks.join('\n\n');
+    }
+} // End class Grok
+
+
+
 /**
  * Download data as a file.
  * Usage: Download(text[, filename]).asMd([filename[, autodate]])
- * @param {*} data - Text for asMd/asTxt, any JSON-serializable value for asJSON
- * @param {string} filename - Optional filename (extension optional)
+ * @param {*} data - Text for asMd/asTxt, any for asJSON
+ * @param {string} [filename] - Optional filename (extension optional)
  */
 // Proxy lets the class be called without `new`
 const Download = new Proxy(class Download {
@@ -139,8 +161,8 @@ const Download = new Proxy(class Download {
     }
 
     /**
-     * @param {string} filename - Optional; 
-     * @param {boolean} autodate - Append datetime to filename? (default: true)
+     * @param {string} [filename] - Optional; 
+     * @param {boolean} [autodate=true] - Append datetime to filename?
      */
     asJSON(filename, autodate=true, indent=2) {
         if (filename) this.filename = filename;
@@ -214,7 +236,7 @@ const addDownloadButtons = () => {
         innerHTML: down_arrow + 'Raw',
         title: "Download Raw JSON",
         onclick: async () => {
-            const threadData = await fetchGrokConversationData();
+            const threadData = await Grok.fetchConversationData();
             const title = document.title || "grok-thread";
             if (threadData) {
                 Download(threadData).asJSON(title);
@@ -229,10 +251,10 @@ const addDownloadButtons = () => {
         innerHTML: down_arrow + 'Md',
         title: "Download as Markdown",
         onclick: async () => {
-            const thread = await getGrokThread();
+            const thread = await Grok.getThread();
             const title = document.title || "grok-thread";
             if (thread) {
-                const markdown = formatGrokThreadAsMarkdown(thread);
+                const markdown = Grok.formatThreadAsMarkdown(thread);
                 Download(markdown).asMd(title);
             } else {
                 alert("Failed to fetch Grok thread data.");
@@ -252,7 +274,7 @@ const addDownloadButtons = () => {
     buttonContainer.append(downloadJsonButton, downloadMdButton, removeLink);
     document.body.appendChild(buttonContainer);
 
-    // Watch for when the url changes and hide this if it's grok.com/imagine
+    // Watch for when the url changes and hide if it's grok.com/imagine
     window.navigation.addEventListener('navigate', (event) => {
         const url = new URL(event.destination.url);
         if (url.pathname.startsWith('/imagine')) {
