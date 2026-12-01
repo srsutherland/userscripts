@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sean's Really Swell Hacker Tools
 // @namespace    http://srsutherland.dev
-// @version      2026.10.21
+// @version      2026.12.01
 // @author       srsutherland
 // @description  A collection of tools for "hacking" websites and data to make javascript more convenient
 // @match        *://*/*
@@ -269,6 +269,170 @@
         document.body.appendChild(downloadAnchorNode); // required for firefox
         downloadAnchorNode.click();
         downloadAnchorNode.remove();
+    }
+
+    /**
+     * Guess a file extension (without the dot) from a MIME type / Content-Type header.
+     * Unlisted image/audio/video/font types fall back to the subtype as-is (image/tiff -> "tiff").
+     * @param {string} contentType - e.g. "image/png" or "text/html; charset=utf-8"
+     * @returns {string|undefined} - e.g. "png", or undefined if unknown
+     */
+    SRS.extensionFromContentType = (contentType) => {
+        const type = (contentType || "").split(";")[0].trim().toLowerCase();
+        if (SRS.extensionFromContentType.map[type]) {
+            return SRS.extensionFromContentType.map[type];
+        }
+        const [kind, sub] = type.split("/");
+        const isMedia = ["image", "audio", "video", "font"].includes(kind);
+        return isMedia && /^[a-z0-9]+$/.test(sub) ? sub : undefined;
+    }
+
+    // MIME type -> extension, for SRS.extensionFromContentType
+    SRS.extensionFromContentType.map = {
+        "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp",
+        "image/avif": "avif", "image/bmp": "bmp", "image/svg+xml": "svg",
+        "image/x-icon": "ico", "image/vnd.microsoft.icon": "ico",
+        "audio/mpeg": "mp3", "audio/ogg": "ogg", "audio/wav": "wav",
+        "video/mp4": "mp4", "video/webm": "webm",
+        "font/woff": "woff", "font/woff2": "woff2", "font/ttf": "ttf", "font/otf": "otf",
+        "text/plain": "txt", "text/html": "html", "text/css": "css", "text/csv": "csv",
+        "text/javascript": "js", "application/javascript": "js",
+        "application/json": "json", "application/pdf": "pdf", "application/zip": "zip",
+        "application/xml": "xml", "text/xml": "xml",
+    };
+
+    /**
+     * Download every URL in `items` into a folder picked with the File System Access API.
+     * The folder picker needs a user click, so when called from the console this waits
+     * for the next click on the page.
+     * Names that are already taken (in this run or in the folder) get a -1, -2, ... suffix.
+     * Names without an extension get one guessed from the response's Content-Type.
+     * @example
+     * const r = await SRS.downloadAllToFolder(urls, { folder: "icons", rename: n => n.replace("-multi-size", "") });
+     * await SRS.downloadAllToFolder(r.failed, { dirHandle: r.dirHandle, folder: "icons" }); // retry, no picker
+     * @param {Iterable<string|{url: string, name?: string}>} items
+     *      URLs or {url, name} objects (can be mixed; async iterables work too)
+     * @param {Object} opts - (opt) options
+     * @param {Function} opts.rename
+     *      (opt) (name, url, index) => filename; return a falsy value to skip.
+     *      Runs before fetching, so `name` is the {name} given or the last part of the URL
+     * @param {number} opts.interval
+     *      (opt) ms to wait between downloads (default: 300)
+     * @param {string} opts.folder
+     *      (opt) subfolder to create inside the picked folder (default: none)
+     * @param {string} opts.startIn
+     *      (opt) where the picker opens (default: "downloads")
+     * @param {FileSystemDirectoryHandle} opts.dirHandle
+     *      (opt) already-picked folder; skips the picker
+     * @returns {Promise<{ok: string[], failed: Array, dirHandle: FileSystemDirectoryHandle}>}
+     *   - Saved filenames, failed items (in their original form, so they can be retried), and the folder
+     */
+    SRS.downloadAllToFolder = async (items, opts = {}) => {
+        const { rename, interval = 300, folder, startIn = "downloads" } = opts;
+        if (typeof items === "string") {
+            items = [items]; // otherwise we'd download each character
+        }
+
+        let root = opts.dirHandle;
+        if (!root) {
+            // showDirectoryPicker() needs transient user activation, which the console doesn't give.
+            if (!navigator.userActivation?.isActive) {
+                console.log("SRS.downloadAllToFolder: click anywhere on the page to pick a folder");
+                await new Promise(resolve => document.addEventListener("click", resolve, { once: true }));
+            }
+            root = await showDirectoryPicker({ mode: "readwrite", startIn });
+        }
+        const dir = folder ? await root.getDirectoryHandle(folder, { create: true }) : root;
+
+        // Last path segment of the URL, without the query string
+        const nameFromUrl = (url) => {
+            const last = new URL(url, location.href).pathname.split("/").filter(Boolean).pop();
+            return last ? decodeURIComponent(last) : undefined;
+        };
+        // getFileHandle() throws on slashes, and Windows rejects the rest
+        const sanitize = (name) => name.replace(/[\\/:*?"<>|]/g, "_");
+        const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+        const hasExtension = (name) => /\.[a-z0-9]{1,5}$/i.test(name);
+
+        const fileExists = async (name) => {
+            try {
+                await dir.getFileHandle(name);
+                return true;
+            } catch (e) {
+                if (e.name === "NotFoundError") return false;
+                if (e.name !== "TypeMismatchError") throw e;
+                return true; // it's a folder; treat as existing
+            }
+        };
+
+        // Lowercased, since Windows filenames are case-insensitive
+        const usedNames = new Set();
+        // name.ext -> name-1.ext -> name-2.ext ... until it's free in both this run and the folder
+        const uniqueName = async (name) => {
+            const dot = name.lastIndexOf(".");
+            const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+            for (let n = 0; ; n++) {
+                const candidate = n ? `${base}-${n}${ext}` : name;
+                if (usedNames.has(candidate.toLowerCase())) continue;
+                if (!await fileExists(candidate)) {
+                    usedNames.add(candidate.toLowerCase());
+                    return candidate;
+                }
+            }
+        };
+
+        const ok = [];
+        const failed = [];
+        let index = 0;
+        let fetchedAny = false;
+        for await (const item of items) {
+            const i = index++;
+            const url = typeof item === "string" ? item : item?.url;
+            if (!url) {
+                console.warn(`SRS.downloadAllToFolder: item ${i} has no url:`, item);
+                failed.push(item);
+                continue;
+            }
+            try {
+                let name = item?.name || nameFromUrl(url) || `file-${i}`;
+                if (rename) {
+                    name = await rename(name, url, i);
+                    if (!name) {
+                        console.log(`${url}: skipped`);
+                        continue;
+                    }
+                }
+
+                // Only wait between actual fetches (skipped items don't count)
+                if (fetchedAny) await sleep(interval);
+                fetchedAny = true;
+
+                const res = await fetch(url);
+                if (!res.ok) {
+                    console.warn(`${name}: HTTP ${res.status}`);
+                    failed.push(item);
+                    continue;
+                }
+                if (!hasExtension(name)) {
+                    const ext = SRS.extensionFromContentType(res.headers.get("content-type"));
+                    if (ext) name += "." + ext;
+                }
+                name = await uniqueName(sanitize(name));
+
+                const fh = await dir.getFileHandle(name, { create: true });
+                const w = await fh.createWritable();
+                await w.write(await res.blob());
+                await w.close();
+                ok.push(name);
+                console.log(`${name}: ok`);
+            } catch (e) {
+                console.error(`${url}:`, e);
+                failed.push(item);
+            }
+        }
+        console.log(`SRS.downloadAllToFolder: done (${ok.length} ok, ${failed.length} failed)`);
+        return { ok, failed, dirHandle: root };
     }
 
     /**
