@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sean's Really Swell Hacker Tools
 // @namespace    http://srsutherland.dev
-// @version      2026.12.01
+// @version      2026.12.01.1
 // @author       srsutherland
 // @description  A collection of tools for "hacking" websites and data to make javascript more convenient
 // @match        *://*/*
@@ -620,6 +620,41 @@
             observer.disconnect();
             SRS.collect._observers.delete(element);
         }
+    }
+
+    /**
+     * Open a plain, full-page textarea in a new tab.
+     * The tab is about:blank (same origin), so returned textarea can be read from here.
+     * @param {string} text - (opt) Initial contents
+     * @returns {HTMLTextAreaElement|undefined} - The textarea (read `.value` later),
+     *   or undefined if the popup was blocked
+     */
+    SRS.textarea = (text = "") => {
+        const tab = window.open("", "_blank");
+        if (!tab) {
+            console.warn("SRS.textarea: popup blocked");
+            return;
+        }
+        const doc = tab.document;
+        doc.title = "textarea";
+        const style = doc.createElement("style");
+        style.textContent = `
+            :root { color-scheme: light dark; }
+            html, body { margin: 0; height: 100%; }
+            textarea {
+                box-sizing: border-box; width: 100%; height: 100%;
+                padding: 1em; border: none; outline: none; resize: none;
+                font-family: monospace;
+            }
+        `;
+        doc.head.appendChild(style);
+        const textarea = doc.createElement("textarea");
+        textarea.id = "textarea";
+        textarea.value = text;
+        textarea.spellcheck = false;
+        doc.body.appendChild(textarea);
+        textarea.focus();
+        return textarea;
     }
 
     SRS.range = function* (start, stop, step=1) {
